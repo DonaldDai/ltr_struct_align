@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>FATCAT Structure Alignment</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family: 'Segoe UI', system-ui, sans-serif; background:#0d0d1a; color:#e0e0e0; padding:20px; }
+h1 { font-size:18px; font-weight:600; margin-bottom:12px; }
+.stats { display:flex; gap:16px; margin-bottom:14px; flex-wrap:wrap; }
+.stat { background:#12122a; border:1px solid #1a1a3a; border-radius:8px; padding:10px 16px; min-width:100px; }
+.stat-val { font-size:22px; font-weight:700; }
+.stat-label { font-size:11px; color:#888; }
+.toolbar { display:flex; gap:12px; align-items:center; margin:10px 0; font-size:13px; flex-wrap:wrap; }
+.toolbar label { color:#888; }
+.toolbar input[type=range] { width:130px; }
+.toolbar .val { color:#e0e0e0; font-weight:600; min-width:45px; }
+.toolbar button { background:#1a1a3a; border:1px solid #333; color:#e0e0e0; padding:5px 12px; border-radius:5px; cursor:pointer; font-size:13px; }
+.toolbar button:hover { background:#252550; }
+.chart-container { position:relative; overflow-x:auto; overflow-y:hidden; }
+canvas { display:block; cursor:crosshair; }
+.tooltip {
+    position:fixed; pointer-events:none; background:#1e1e3a; border:1px solid #444;
+    border-radius:8px; padding:10px 14px; font-size:12px; z-index:100;
+    box-shadow:0 4px 20px #0008; display:none; max-width:320px;
+}
+.tooltip .tt-row { display:flex; justify-content:space-between; gap:16px; margin:2px 0; }
+.tooltip .tt-label { color:#888; }
+.tooltip .tt-val { font-weight:600; text-align:right; }
+.legend { display:flex; gap:16px; margin:8px 0; flex-wrap:wrap; font-size:12px; }
+.legend-item { display:flex; align-items:center; gap:5px; }
+.legend-swatch { width:14px; height:14px; border-radius:3px; }
+</style>
+</head>
+<body>
+
+<h1 id="title">FATCAT Structure Alignment</h1>
+
+<div class="stats" id="stats"></div>
+
+<div class="toolbar">
+    <label>Distance threshold:</label>
+    <input type="range" id="threshold-slider" min="0.5" max="10" step="0.5" value="3">
+    <span class="val" id="threshold-val">3.0 Å</span>
+
+    <label>Min block:</label>
+    <input type="range" id="minblock-slider" min="1" max="30" step="1" value="5">
+    <span class="val" id="minblock-val">5</span>
+
+    <span style="width:1px;height:20px;background:#333;margin:0 8px"></span>
+
+    <button id="zoom-out">− Zoom out</button>
+    <button id="zoom-in">+ Zoom in</button>
+    <button id="zoom-fit">Fit</button>
+    <span class="val" id="zoom-val"></span>
+</div>
+
+<div class="legend">
+    <div class="legend-item"><div class="legend-swatch" style="background:#2e7d32"></div>Conserved</div>
+    <div class="legend-item"><div class="legend-swatch" style="background:#ef6c00"></div>Variable</div>
+    <div class="legend-item"><div class="legend-swatch" style="background:#c62828"></div>Gap</div>
+    <div class="legend-item"><div class="legend-swatch" style="background:#f5a623"></div>Twist</div>
+</div>
+
+<div class="chart-container" id="container">
+    <canvas id="chart"></canvas>
+</div>
+
+<div class="tooltip" id="tooltip"></div>
+
+<script>
+let rawData = null;
+let distThreshold = 3.0;
+let minBlockLen = 5;
+let cellW = 4;        // current zoom level (px per position)
+const ZOOM_MIN = 1;
+const ZOOM_MAX = 16;
+const ZOOM_STEP = 1.5;
+
+async function loadData() {
+    try {
+        const resp = await fetch('fatcat_results.json');
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        rawData = await resp.json();
+        if (rawData.parameters) {
+            distThreshold = rawData.parameters.distance_threshold || 3.0;
+            minBlockLen = rawData.parameters.min_block_length || 5;
+        }
+        const p1 = (rawData.header.protein1 || '').replace(/\.pdb$/,'').split('_')[0];
+        const p2 = (rawData.header.protein2 || '').replace(/\.pdb$/,'').split('_')[0];
+        document.getElementById('title').textContent = `FATCAT Structure Alignment — ${p1} vs ${p2}`;
+        fitZoom();
+        updateControls();
+        render();
+    } catch (e) {
+        document.getElementById('title').innerHTML +=
+            `<br><span style="color:#c62828;font-size:13px">Failed to load fatcat_results.json — ${e.message}</span>`;
+    }
+}
+
+function fitZoom() {
+    if (!rawData) return;
+    const containerW = document.getElementById('container').clientWidth - 120;
+    cellW = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, containerW / rawData.positions.length));
+}
+
+function reclassify(positions, threshold, minLen) {
+    const n = positions.length;
+    const cls = positions.map(p => {
+        if (p.is_gap) return 'gap';
+        if (p.ca_distance == null) return 'variable';
+        return p.ca_distance <= threshold ? 'conserved' : 'variable';
+    });
+    let i = 0;
+    while (i < n) {
+        if (cls[i] === 'conserved') {
+            let j = i; while (j < n && cls[j] === 'conserved') j++;
+            if (j - i < minLen) for (let k = i; k < j; k++) cls[k] = 'variable';
+            i = j;
+        } else i++;
+    }
+    return cls;
+}
+
+function findBlocks(cls) {
+    const blocks = [], vars = [];
+    let i = 0, n = cls.length;
+    while (i < n) {
+        if (cls[i] === 'conserved') {
+            let j = i; while (j < n && cls[j] === 'conserved') j++;
+            blocks.push({start:i,end:j}); i=j;
+        } else i++;
+    }
+    let prev = 0;
+    blocks.forEach(b => { if (b.start>prev) vars.push({start:prev,end:b.start}); prev=b.end; });
+    if (prev < n) vars.push({start:prev,end:n});
+    return {blocks, vars};
+}
+
+function updateControls() {
+    document.getElementById('threshold-slider').value = distThreshold;
+    document.getElementById('threshold-val').textContent = distThreshold.toFixed(1)+' Å';
+    document.getElementById('minblock-slider').value = minBlockLen;
+    document.getElementById('minblock-val').textContent = minBlockLen;
+    document.getElementById('zoom-val').textContent = cellW.toFixed(1)+'px';
+}
+
+function render() {
+    if (!rawData) return;
+    const positions = rawData.positions;
+    const twists = rawData.twists || [];
+    const cls = reclassify(positions, distThreshold, minBlockLen);
+    const {blocks, vars} = findBlocks(cls);
+
+    const p1Name = (rawData.header.protein1||'Chain 1').replace(/\.pdb$/,'').split('_')[0];
+    const p2Name = (rawData.header.protein2||'Chain 2').replace(/\.pdb$/,'').split('_')[0];
+
+    // Stats
+    const nCons = cls.filter(c=>c==='conserved').length;
+    const nVar = cls.filter(c=>c==='variable').length;
+    const nGap = cls.filter(c=>c==='gap').length;
+    const dists = positions.filter(p=>p.ca_distance!=null).map(p=>p.ca_distance);
+    const meanD = dists.length ? (dists.reduce((a,b)=>a+b,0)/dists.length).toFixed(2) : '-';
+
+    document.getElementById('stats').innerHTML = [
+        {v:rawData.header.twists||0,l:'Twists',c:'#f5a623'},
+        {v:blocks.length,l:'Conserved blocks',c:'#2e7d32'},
+        {v:vars.length,l:'Variable regions',c:'#ef6c00'},
+        {v:nCons,l:'Conserved',c:'#66bb6a'},
+        {v:nVar,l:'Variable',c:'#ffa726'},
+        {v:nGap,l:'Gaps',c:'#c62828'},
+        {v:meanD+' Å',l:'Mean Cα dist',c:'#4a90d9'},
+    ].map(s=>`<div class="stat"><div class="stat-val" style="color:${s.c}">${s.v}</div><div class="stat-label">${s.l}</div></div>`).join('');
+
+    // Canvas
+    const canvas = document.getElementById('chart');
+    const ctx = canvas.getContext('2d');
+    const n = positions.length;
+
+    const ml = 80, mr = 40, mt = 14;
+    const chartW = n * cellW;
+    const totalW = ml + chartW + mr;
+    const showLetters = cellW >= 8;
+
+    const pH_dist = 150;
+    const pH_seq = showLetters ? 18 : 12;
+    const pH_cls = 24;
+    const pH_blk = 16;
+    const pH_axis = 44;
+    const gap = 5;
+
+    const totalH = mt + pH_dist + gap + pH_seq + gap + pH_seq + gap + pH_cls + gap + pH_blk + gap + pH_axis + 10;
+
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = totalW * dpr;
+    canvas.height = totalH * dpr;
+    canvas.style.width = totalW + 'px';
+    canvas.style.height = totalH + 'px';
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+    ctx.fillStyle = '#0d0d1a';
+    ctx.fillRect(0,0,totalW,totalH);
+
+    // ── Cα distance ──
+    const y0 = mt;
+    const maxDist = Math.min(20, Math.max(6, ...dists.filter(d=>d<80)));
+
+    ctx.textAlign='right'; ctx.font='10px sans-serif';
+    for (let d=0; d<=maxDist; d+=2) {
+        const y = y0+pH_dist-(d/maxDist)*pH_dist;
+        ctx.fillStyle='#444'; ctx.fillText(d, ml-6, y+3);
+        ctx.strokeStyle='#151528'; ctx.beginPath(); ctx.moveTo(ml,y); ctx.lineTo(ml+chartW,y); ctx.stroke();
+    }
+    ctx.save(); ctx.fillStyle='#888'; ctx.textAlign='center';
+    ctx.translate(14, y0+pH_dist/2); ctx.rotate(-Math.PI/2);
+    ctx.fillText('Cα distance (Å)',0,0); ctx.restore();
+
+    const thY = y0+pH_dist-(distThreshold/maxDist)*pH_dist;
+    ctx.strokeStyle='#ef6c00'; ctx.globalAlpha=0.5;
+    ctx.setLineDash([5,3]); ctx.beginPath(); ctx.moveTo(ml,thY); ctx.lineTo(ml+chartW,thY); ctx.stroke();
+    ctx.setLineDash([]); ctx.globalAlpha=1;
+    ctx.fillStyle='#ef6c00'; ctx.textAlign='left'; ctx.font='9px sans-serif';
+    ctx.fillText(distThreshold.toFixed(1)+' Å', ml+chartW+3, thY+3);
+
+    for (let i=0; i<n; i++) {
+        const p=positions[i], x=ml+i*cellW;
+        if (p.is_gap) {
+            ctx.fillStyle='#c6282830'; ctx.fillRect(x,y0,cellW,pH_dist);
+        } else if (p.ca_distance!=null) {
+            const d=Math.min(p.ca_distance,maxDist);
+            const barH=(d/maxDist)*pH_dist;
+            ctx.fillStyle=cls[i]==='conserved'?'#2e7d32':'#ef6c00';
+            ctx.globalAlpha=0.35+0.65*Math.min(1,d/maxDist);
+            ctx.fillRect(x,y0+pH_dist-barH,cellW-0.3,barH);
+            ctx.globalAlpha=1;
+        }
+    }
+
+    // ── Sequence 1 ──
+    const y1 = y0 + pH_dist + gap;
+    ctx.fillStyle='#4a90d9'; ctx.font='10px sans-serif'; ctx.textAlign='right';
+    ctx.fillText(p1Name, ml-6, y1+pH_seq/2+3);
+
+    for (let i=0; i<n; i++) {
+        const p=positions[i], x=ml+i*cellW;
+        const aa = p.chain1_aa || '-';
+        const isGap = aa==='-';
+        ctx.fillStyle = isGap ? '#c6282844' : '#1a2744';
+        ctx.fillRect(x, y1, cellW-0.3, pH_seq);
+        if (showLetters) {
+            ctx.fillStyle = isGap ? '#c62828' : '#b0c4de';
+            ctx.font = '10px monospace'; ctx.textAlign='center';
+            ctx.fillText(aa, x+cellW/2, y1+pH_seq-4);
+        }
+    }
+
+    // ── Sequence 2 ──
+    const y2 = y1 + pH_seq + gap;
+    ctx.fillStyle='#e05555'; ctx.font='10px sans-serif'; ctx.textAlign='right';
+    ctx.fillText(p2Name, ml-6, y2+pH_seq/2+3);
+
+    for (let i=0; i<n; i++) {
+        const p=positions[i], x=ml+i*cellW;
+        const aa = p.chain2_aa || '-';
+        const isGap = aa==='-';
+        ctx.fillStyle = isGap ? '#c6282844' : '#2a1a1a';
+        ctx.fillRect(x, y2, cellW-0.3, pH_seq);
+        if (showLetters) {
+            ctx.fillStyle = isGap ? '#c62828' : '#deb0b0';
+            ctx.font = '10px monospace'; ctx.textAlign='center';
+            ctx.fillText(aa, x+cellW/2, y2+pH_seq-4);
+        }
+    }
+
+    // ── Classification ──
+    const y3 = y2 + pH_seq + gap;
+    ctx.fillStyle='#666'; ctx.font='10px sans-serif'; ctx.textAlign='right';
+    ctx.fillText('Region', ml-6, y3+pH_cls/2+3);
+    for (let i=0; i<n; i++) {
+        const x=ml+i*cellW;
+        ctx.fillStyle = cls[i]==='conserved'?'#2e7d32':cls[i]==='gap'?'#c62828':'#ef6c00';
+        ctx.fillRect(x, y3, cellW-0.3, pH_cls);
+    }
+
+    // ── FATCAT block ──
+    const y4 = y3 + pH_cls + gap;
+    ctx.fillStyle='#666'; ctx.font='10px sans-serif'; ctx.textAlign='right';
+    ctx.fillText('FATCAT blk', ml-6, y4+pH_blk/2+3);
+    const bClr=['#4a90d9','#e05555','#43a047','#f5a623','#aa00ff','#00bcd4'];
+    for (let i=0; i<n; i++) {
+        const p=positions[i], x=ml+i*cellW;
+        if (p.block_id!=null) {
+            ctx.fillStyle=bClr[p.block_id%bClr.length]; ctx.globalAlpha=0.65;
+            ctx.fillRect(x,y4,cellW-0.3,pH_blk); ctx.globalAlpha=1;
+        }
+    }
+
+    // ── Twists ──
+    twists.forEach(tw => {
+        const x=ml+tw.alignment_index*cellW;
+        ctx.strokeStyle='#f5a623'; ctx.lineWidth=1.5;
+        ctx.beginPath(); ctx.moveTo(x,y0); ctx.lineTo(x,y4+pH_blk); ctx.stroke();
+        ctx.lineWidth=1;
+        ctx.fillStyle='#f5a623'; ctx.font='11px sans-serif'; ctx.textAlign='center';
+        ctx.fillText('★',x,y0-2);
+    });
+
+    // ── X axis ──
+    const yAx = y4 + pH_blk + gap;
+    ctx.strokeStyle='#333'; ctx.beginPath(); ctx.moveTo(ml,yAx); ctx.lineTo(ml+chartW,yAx); ctx.stroke();
+    ctx.textAlign='center';
+    for (let i=0; i<n; i++) {
+        const p=positions[i];
+        if (p.chain1_resid==null) continue;
+        const r=p.chain1_resid, x=ml+i*cellW;
+        if (r%100===0) {
+            ctx.strokeStyle='#555'; ctx.beginPath(); ctx.moveTo(x,yAx); ctx.lineTo(x,yAx+10); ctx.stroke();
+            ctx.fillStyle='#ccc'; ctx.font='10px sans-serif'; ctx.fillText(r,x,yAx+22);
+        } else if (r%50===0) {
+            ctx.strokeStyle='#333'; ctx.beginPath(); ctx.moveTo(x,yAx); ctx.lineTo(x,yAx+6); ctx.stroke();
+            ctx.fillStyle='#888'; ctx.font='9px sans-serif'; ctx.fillText(r,x,yAx+18);
+        }
+    }
+    ctx.fillStyle='#888'; ctx.font='11px sans-serif'; ctx.textAlign='center';
+    ctx.fillText('Residue position (Chain 1)', ml+chartW/2, yAx+38);
+
+    // ── Hover ──
+    const tooltip = document.getElementById('tooltip');
+    canvas.onmousemove = e => {
+        const rect = canvas.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        const idx = Math.floor((mx-ml)/cellW);
+        if (idx<0||idx>=n) { tooltip.style.display='none'; return; }
+        const p=positions[idx], c=cls[idx];
+        const clr={conserved:'#2e7d32',gap:'#c62828',variable:'#ef6c00'};
+        const aa1=p.chain1_aa||'-', aa2=p.chain2_aa||'-';
+        const g1=aa1==='-', g2=aa2==='-';
+
+        let gapNote = '';
+        if (g1&&!g2) gapNote = `<span style="color:#c62828">gap in ${p1Name}</span>`;
+        else if (!g1&&g2) gapNote = `<span style="color:#c62828">gap in ${p2Name}</span>`;
+        else if (g1&&g2) gapNote = `<span style="color:#c62828">both gaps</span>`;
+
+        let rows = [
+            ['Alignment pos', idx+1],
+            [p1Name, g1?`<span style="color:#c62828">— gap —</span>`:`<b>${aa1}</b> pos ${p.chain1_resid}`],
+            [p2Name, g2?`<span style="color:#c62828">— gap —</span>`:`<b>${aa2}</b> pos ${p.chain2_resid}`],
+        ];
+        if (gapNote) rows.push(['Gap', gapNote]);
+        rows.push(['Cα distance', p.ca_distance!=null?`<b>${p.ca_distance.toFixed(2)}</b> Å`:'N/A']);
+        rows.push(['FATCAT block', p.block_id!=null?p.block_id:'—']);
+        rows.push(['Classification', `<span style="color:${clr[c]};font-weight:700">${c}</span>`]);
+        const tw=twists.find(t=>t.alignment_index===idx);
+        if (tw) rows.push(['★ Twist',`Block ${tw.from_block} → ${tw.to_block}`]);
+
+        tooltip.innerHTML = rows.map(([l,v])=>
+            `<div class="tt-row"><span class="tt-label">${l}</span><span class="tt-val">${v}</span></div>`
+        ).join('');
+        tooltip.style.display='block';
+        tooltip.style.left=Math.min(e.clientX+16,window.innerWidth-340)+'px';
+        tooltip.style.top=Math.min(e.clientY-10,window.innerHeight-220)+'px';
+    };
+    canvas.onmouseleave = ()=>{ tooltip.style.display='none'; };
+}
+
+// ── Controls ──
+document.getElementById('threshold-slider').oninput = e => { distThreshold=parseFloat(e.target.value); updateControls(); render(); };
+document.getElementById('minblock-slider').oninput = e => { minBlockLen=parseInt(e.target.value); updateControls(); render(); };
+document.getElementById('zoom-in').onclick = () => { cellW=Math.min(ZOOM_MAX, cellW*ZOOM_STEP); updateControls(); render(); };
+document.getElementById('zoom-out').onclick = () => { cellW=Math.max(ZOOM_MIN, cellW/ZOOM_STEP); updateControls(); render(); };
+document.getElementById('zoom-fit').onclick = () => { fitZoom(); updateControls(); render(); };
+
+// Scroll wheel zoom
+document.getElementById('container').addEventListener('wheel', e => {
+    e.preventDefault();
+    if (e.deltaY < 0) cellW = Math.min(ZOOM_MAX, cellW * 1.2);
+    else cellW = Math.max(ZOOM_MIN, cellW / 1.2);
+    updateControls(); render();
+}, {passive: false});
+
+loadData();
+</script>
+</body>
+</html>
